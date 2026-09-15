@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -53,7 +54,7 @@ func main() {
 	}
 	startTime := time.Now()
 	kitutil.SetLogging(common.SysLog, func(message string) {
-		logger.LogError(nil, message)
+		logger.LogError(context.Background(), message)
 	})
 	kitutil.SetSystemErrorLogging(common.SysError)
 
@@ -211,8 +212,16 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
+	// LISTEN_HOST optionally restricts the listener to a specific interface, e.g.
+	// LISTEN_HOST=127.0.0.1. It is unset by default so existing deployments keep
+	// listening on all interfaces (":port"). net.JoinHostPort keeps IPv6 literals valid.
+	listenAddr := ":" + port
+	if listenHost := strings.TrimSpace(os.Getenv("LISTEN_HOST")); listenHost != "" {
+		listenAddr = net.JoinHostPort(listenHost, port)
+	}
+
 	srv := &http.Server{
-		Addr:    ":" + port,
+		Addr:    listenAddr,
 		Handler: server,
 	}
 

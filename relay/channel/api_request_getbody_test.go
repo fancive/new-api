@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -30,7 +31,7 @@ func TestApplyUpstreamBodyMetadataSetsReplayableMetadata(t *testing.T) {
 
 	body, closer, err := relaycommon.NewOutboundJSONBody(payload)
 	require.NoError(t, err)
-	defer closer.Close()
+	defer func() { assert.NoError(t, closer.Close()) }()
 
 	// NewRequest hides the body's dynamic type behind req.Body, so metadata
 	// extraction must use the original body passed to NewRequest.
@@ -72,7 +73,7 @@ func TestApplyUpstreamBodyMetadataHidesRawBodyStorageCloser(t *testing.T) {
 	payload := []byte(`{"model":"test-model","input":"raw storage"}`)
 	storage, err := common.CreateBodyStorage(payload)
 	require.NoError(t, err)
-	defer storage.Close()
+	defer func() { assert.NoError(t, storage.Close()) }()
 
 	req, err := http.NewRequest(http.MethodPost, "https://example.com/v1/chat/completions", storage)
 	require.NoError(t, err)
@@ -137,7 +138,7 @@ func TestApplyUpstreamBodyMetadataKeepsExistingGetBody(t *testing.T) {
 	payload := []byte(`{"model":"test-model"}`)
 	body, closer, err := relaycommon.NewOutboundJSONBody(payload)
 	require.NoError(t, err)
-	defer closer.Close()
+	defer func() { assert.NoError(t, closer.Close()) }()
 
 	req, err := http.NewRequest(http.MethodPost, "https://example.com/v1/chat/completions", body)
 	require.NoError(t, err)
@@ -162,7 +163,7 @@ func TestApplyUpstreamBodyMetadataEmptyStorageRemainsReplayable(t *testing.T) {
 
 	storage, err := common.CreateBodyStorage(nil)
 	require.NoError(t, err)
-	defer storage.Close()
+	defer func() { assert.NoError(t, storage.Close()) }()
 	body := common.NewReplayableBodyReader(storage)
 
 	req, err := http.NewRequest(http.MethodPost, "https://example.com/v1/chat/completions", body)
@@ -229,7 +230,7 @@ func TestDoTaskApiRequest_KeepsReplayableGetBody(t *testing.T) {
 	adaptor := &stubTaskAdaptor{baseURL: server.URL}
 	resp, err := DoTaskApiRequest(adaptor, ctx, info, bytes.NewReader(payload))
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { assert.NoError(t, resp.Body.Close()) }()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	received := <-receivedCh
 	require.NoError(t, received.err)
@@ -265,19 +266,16 @@ func acceptH2TestConnection(ln net.Listener) (net.Conn, *http2.Framer, error) {
 
 	preface := make([]byte, len(http2.ClientPreface))
 	if _, err := io.ReadFull(conn, preface); err != nil {
-		conn.Close()
-		return nil, nil, fmt.Errorf("read client preface: %w", err)
+		return nil, nil, errors.Join(fmt.Errorf("read client preface: %w", err), conn.Close())
 	}
 	if !bytes.Equal(preface, []byte(http2.ClientPreface)) {
-		conn.Close()
-		return nil, nil, fmt.Errorf("unexpected client preface")
+		return nil, nil, errors.Join(fmt.Errorf("unexpected client preface"), conn.Close())
 	}
 
 	framer := http2.NewFramer(conn, conn)
 	framer.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	if err := framer.WriteSettings(); err != nil {
-		conn.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, conn.Close())
 	}
 	return conn, framer, nil
 }
@@ -361,7 +359,11 @@ func runResetOnFirstStreamServer(ln net.Listener, expectRetry bool) <-chan h2Ser
 			res.err = err
 			return
 		}
-		defer conn.Close()
+		defer func() {
+			if cerr := conn.Close(); cerr != nil && res.err == nil {
+				res.err = cerr
+			}
+		}()
 
 	attempts:
 		for attempt := 0; ; attempt++ {
@@ -407,8 +409,7 @@ func runGoAwayAfterFirstRequestServer(ln net.Listener) <-chan h2ServerResult {
 			}
 			streamID, body, err := readH2TestRequest(framer)
 			if err != nil {
-				conn.Close()
-				res.err = err
+				res.err = errors.Join(err, conn.Close())
 				return
 			}
 			res.streamCount++
@@ -416,19 +417,15 @@ func runGoAwayAfterFirstRequestServer(ln net.Listener) <-chan h2ServerResult {
 
 			if attempt == 0 {
 				err = framer.WriteGoAway(0, http2.ErrCodeNo, nil)
-				conn.Close()
-				if err != nil {
-					res.err = err
+				res.err = errors.Join(err, conn.Close())
+				if res.err != nil {
 					return
 				}
 				continue
 			}
 
 			err = writeH2TestResponse(framer, streamID)
-			conn.Close()
-			if err != nil {
-				res.err = err
-			}
+			res.err = errors.Join(err, conn.Close())
 			return
 		}
 	}()
@@ -463,7 +460,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterUpstreamStreamReset(t *testing.T) {
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
+	defer func() { assert.NoError(t, ln.Close()) }()
 	resCh := runResetOnFirstStreamServer(ln, true)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
@@ -473,7 +470,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterUpstreamStreamReset(t *testing.T) {
 	// original replayable body to the metadata helper after NewRequest.
 	body, closer, err := relaycommon.NewOutboundJSONBody(payload)
 	require.NoError(t, err)
-	defer closer.Close()
+	defer func() { assert.NoError(t, closer.Close()) }()
 
 	req, err := http.NewRequest(http.MethodPost, "http://upstream.test/v1/chat/completions", body)
 	require.NoError(t, err)
@@ -482,7 +479,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterUpstreamStreamReset(t *testing.T) {
 
 	resp, err := client.Do(req)
 	require.NoError(t, err, "the transport must transparently retry after RST_STREAM")
-	defer resp.Body.Close()
+	defer func() { assert.NoError(t, resp.Body.Close()) }()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
 	srv := awaitH2ServerResult(t, resCh)
@@ -498,14 +495,14 @@ func TestUpstreamGetBody_HTTP2RetryAfterUpstreamStreamReset_PassThrough(t *testi
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
+	defer func() { assert.NoError(t, ln.Close()) }()
 	resCh := runResetOnFirstStreamServer(ln, true)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
 	defer transport.CloseIdleConnections()
 
 	body, storage := newPassThroughBody(t, payload)
-	defer storage.Close()
+	defer func() { assert.NoError(t, storage.Close()) }()
 	req, err := http.NewRequest(http.MethodPost, "http://upstream.test/v1/chat/completions", body)
 	require.NoError(t, err)
 	ApplyUpstreamBodyMetadata(req, body)
@@ -514,7 +511,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterUpstreamStreamReset_PassThrough(t *testi
 
 	resp, err := client.Do(req)
 	require.NoError(t, err, "the transport must transparently retry a pass-through body after RST_STREAM")
-	defer resp.Body.Close()
+	defer func() { assert.NoError(t, resp.Body.Close()) }()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
 	srv := awaitH2ServerResult(t, resCh)
@@ -530,14 +527,14 @@ func TestUpstreamGetBody_HTTP2RetryAfterGracefulGoAway_PassThrough(t *testing.T)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
+	defer func() { assert.NoError(t, ln.Close()) }()
 	resCh := runGoAwayAfterFirstRequestServer(ln)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
 	defer transport.CloseIdleConnections()
 
 	body, storage := newPassThroughBody(t, payload)
-	defer storage.Close()
+	defer func() { assert.NoError(t, storage.Close()) }()
 	req, err := http.NewRequest(http.MethodPost, "http://upstream.test/v1/chat/completions", body)
 	require.NoError(t, err)
 	ApplyUpstreamBodyMetadata(req, body)
@@ -545,7 +542,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterGracefulGoAway_PassThrough(t *testing.T)
 
 	resp, err := client.Do(req)
 	require.NoError(t, err, "the transport must retry on a new connection after graceful GOAWAY")
-	defer resp.Body.Close()
+	defer func() { assert.NoError(t, resp.Body.Close()) }()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
 	srv := awaitH2ServerResult(t, resCh)
@@ -564,7 +561,7 @@ func TestUpstreamGetBody_HTTP2CannotRetryWithoutGetBody(t *testing.T) {
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
+	defer func() { assert.NoError(t, ln.Close()) }()
 	resCh := runResetOnFirstStreamServer(ln, false)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
@@ -572,7 +569,7 @@ func TestUpstreamGetBody_HTTP2CannotRetryWithoutGetBody(t *testing.T) {
 
 	body, closer, err := relaycommon.NewOutboundJSONBody(payload)
 	require.NoError(t, err)
-	defer closer.Close()
+	defer func() { assert.NoError(t, closer.Close()) }()
 
 	req, err := http.NewRequest(http.MethodPost, "http://upstream.test/v1/chat/completions", body)
 	require.NoError(t, err)

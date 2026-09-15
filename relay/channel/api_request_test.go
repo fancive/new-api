@@ -8,6 +8,7 @@ import (
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -204,4 +205,154 @@ func TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders(t *testing.
 	require.Equal(t, "Codex CLI", upstreamReq.Header.Get("Originator"))
 	require.Equal(t, "sess-123", upstreamReq.Header.Get("Session_id"))
 	require.Empty(t, upstreamReq.Header.Get("X-Codex-Beta-Features"))
+}
+
+func TestProcessHeaderOverride_ClientHeaderPlaceholder(t *testing.T) {
+	t.Parallel()
+
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name          string
+		template      string
+		clientHeaders map[string]string
+		isChannelTest bool
+		apiKey        string
+		wantValue     string
+		wantAbsent    bool
+		wantErr       bool
+	}{
+		{
+			name:          "non-empty client value wins over fallback",
+			template:      "{client_header:X-Session|fallback-uuid}",
+			clientHeaders: map[string]string{"X-Session": "client-session"},
+			wantValue:     "client-session",
+		},
+		{
+			name:          "blank client value falls back",
+			template:      "{client_header:X-Session|fallback-uuid}",
+			clientHeaders: map[string]string{"X-Session": "   "},
+			wantValue:     "fallback-uuid",
+		},
+		{
+			name:          "client value keeps surrounding whitespace verbatim",
+			template:      "{client_header:X-Session|fallback-uuid}",
+			clientHeaders: map[string]string{"X-Session": "  client-session  "},
+			wantValue:     "  client-session  ",
+		},
+		{
+			name:      "absent client header falls back",
+			template:  "{client_header:X-Session|fallback-uuid}",
+			wantValue: "fallback-uuid",
+		},
+		{
+			name:       "placeholder without fallback stays absent",
+			template:   "{client_header:X-Session}",
+			wantAbsent: true,
+		},
+		{
+			name:          "channel test ignores caller header and uses fallback",
+			template:      "{client_header:X-Session|fallback-uuid}",
+			clientHeaders: map[string]string{"X-Session": "client-session"},
+			isChannelTest: true,
+			wantValue:     "fallback-uuid",
+		},
+		{
+			name:          "channel test without fallback stays absent",
+			template:      "{client_header:X-Session}",
+			clientHeaders: map[string]string{"X-Session": "client-session"},
+			isChannelTest: true,
+			wantAbsent:    true,
+		},
+		{
+			name:       "empty fallback after pipe stays absent",
+			template:   "{client_header:X-Session|}",
+			wantAbsent: true,
+		},
+		{
+			name:      "fallback interpolates api_key",
+			template:  "{client_header:X-Auth|Bearer {api_key}}",
+			apiKey:    "sk-channel",
+			wantValue: "Bearer sk-channel",
+		},
+		{
+			name:          "client value is verbatim and does not expand api_key",
+			template:      "{client_header:X-Auth|Bearer {api_key}}",
+			clientHeaders: map[string]string{"X-Auth": "Bearer {api_key}"},
+			apiKey:        "sk-channel",
+			wantValue:     "Bearer {api_key}",
+		},
+		{
+			name:     "missing closing brace is rejected",
+			template: "{client_header:X-Session",
+			wantErr:  true,
+		},
+		{
+			name:     "empty placeholder body is rejected",
+			template: "{client_header:",
+			wantErr:  true,
+		},
+		{
+			name:          "channel test empty placeholder body is rejected",
+			template:      "{client_header:",
+			isChannelTest: true,
+			wantErr:       true,
+		},
+		{
+			name:     "empty name is rejected",
+			template: "{client_header:|fallback}",
+			wantErr:  true,
+		},
+		{
+			name:     "trailing text after placeholder is rejected",
+			template: "{client_header:X|fb} extra",
+			wantErr:  true,
+		},
+		{
+			name:     "extra closing brace is rejected",
+			template: "{client_header:X|fb}}",
+			wantErr:  true,
+		},
+		{
+			name:     "nested template in fallback is rejected",
+			template: "{client_header:X|{client_header:Y}}",
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			for key, value := range tc.clientHeaders {
+				ctx.Request.Header.Set(key, value)
+			}
+
+			info := &relaycommon.RelayInfo{
+				IsChannelTest: tc.isChannelTest,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ApiKey: tc.apiKey,
+					HeadersOverride: map[string]any{
+						"x-session": tc.template,
+					},
+				},
+			}
+
+			headers, err := processHeaderOverride(info, ctx)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if tc.wantAbsent {
+				_, ok := headers["x-session"]
+				assert.False(t, ok)
+				return
+			}
+			assert.Equal(t, tc.wantValue, headers["x-session"])
+		})
+	}
 }

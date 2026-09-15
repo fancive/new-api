@@ -49,11 +49,12 @@ func ApplyUpstreamBodyMetadata(req *http.Request, body io.Reader) {
 }
 
 func SetupApiRequestHeader(info *common.RelayInfo, c *gin.Context, req *http.Header) {
-	if info.RelayMode == constant.RelayModeAudioTranscription || info.RelayMode == constant.RelayModeAudioTranslation {
+	switch info.RelayMode {
+	case constant.RelayModeAudioTranscription, constant.RelayModeAudioTranslation:
 		// multipart/form-data
-	} else if info.RelayMode == constant.RelayModeRealtime {
+	case constant.RelayModeRealtime:
 		// websocket
-	} else {
+	default:
 		req.Set("Content-Type", c.Request.Header.Get("Content-Type"))
 		req.Set("Accept", c.Request.Header.Get("Accept"))
 		if info.IsStream && c.Request.Header.Get("Accept") == "" {
@@ -150,43 +151,92 @@ func shouldSkipPassthroughHeader(name string) bool {
 	return false
 }
 
-func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey string) (string, bool, error) {
-	trimmed := strings.TrimSpace(template)
-	if strings.HasPrefix(trimmed, clientHeaderPlaceholderPrefix) {
-		afterPrefix := trimmed[len(clientHeaderPlaceholderPrefix):]
-		end := strings.Index(afterPrefix, "}")
-		if end < 0 || end != len(afterPrefix)-1 {
-			return "", false, fmt.Errorf("client_header placeholder must be the full value: %q", template)
-		}
+// clientHeaderPlaceholder is a parsed "{client_header:NAME|fallback}" template.
+type clientHeaderPlaceholder struct {
+	name     string
+	fallback string
+}
 
-		name := strings.TrimSpace(afterPrefix[:end])
-		if name == "" {
-			return "", false, fmt.Errorf("client_header placeholder name is empty: %q", template)
+// parseClientHeaderPlaceholder parses "{client_header:NAME}" and
+// "{client_header:NAME|fallback}". The bool reports whether the template is a
+// client_header placeholder; malformed placeholders return an error.
+//
+// The closing brace must be the last character of the template. The fallback may
+// contain the {api_key} placeholder but no other brace, so nested templates are
+// rejected instead of being silently mis-parsed.
+func parseClientHeaderPlaceholder(template string) (clientHeaderPlaceholder, bool, error) {
+	trimmed := strings.TrimSpace(template)
+	if !strings.HasPrefix(trimmed, clientHeaderPlaceholderPrefix) {
+		return clientHeaderPlaceholder{}, false, nil
+	}
+
+	afterPrefix := trimmed[len(clientHeaderPlaceholderPrefix):]
+	end := strings.LastIndex(afterPrefix, "}")
+	if end < 0 || end != len(afterPrefix)-1 {
+		return clientHeaderPlaceholder{}, true, fmt.Errorf("client_header placeholder must be the full value: %q", template)
+	}
+
+	name, fallback, hasFallback := strings.Cut(afterPrefix[:end], "|")
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return clientHeaderPlaceholder{}, true, fmt.Errorf("client_header placeholder name is empty: %q", template)
+	}
+	if strings.ContainsAny(name, "{}|") {
+		return clientHeaderPlaceholder{}, true, fmt.Errorf("client_header placeholder name is invalid: %q", template)
+	}
+	if !hasFallback {
+		return clientHeaderPlaceholder{name: name}, true, nil
+	}
+
+	fallback = strings.TrimSpace(fallback)
+	if strings.ContainsAny(strings.ReplaceAll(fallback, "{api_key}", ""), "{}") {
+		return clientHeaderPlaceholder{}, true, fmt.Errorf("client_header placeholder fallback may only contain {api_key}: %q", template)
+	}
+	return clientHeaderPlaceholder{name: name, fallback: fallback}, true, nil
+}
+
+func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey string, readClientHeader bool) (string, bool, error) {
+	placeholder, isClientHeader, err := parseClientHeaderPlaceholder(template)
+	if err != nil {
+		return "", false, err
+	}
+
+	if !isClientHeader {
+		if strings.Contains(template, "{api_key}") {
+			template = strings.ReplaceAll(template, "{api_key}", apiKey)
 		}
+		if strings.TrimSpace(template) == "" {
+			return "", false, nil
+		}
+		return template, true, nil
+	}
+
+	// During channel tests readClientHeader is false because the probed request is
+	// not the caller's traffic; only a fallback can then resolve the value.
+	if readClientHeader {
 		if c == nil || c.Request == nil {
 			return "", false, fmt.Errorf("missing request context for client_header placeholder")
 		}
-		clientHeaderValue := c.Request.Header.Get(name)
-		if strings.TrimSpace(clientHeaderValue) == "" {
-			return "", false, nil
+		// A non-blank client value wins and is used verbatim: {api_key} is never
+		// interpolated into client-supplied content.
+		if clientHeaderValue := c.Request.Header.Get(placeholder.name); strings.TrimSpace(clientHeaderValue) != "" {
+			return clientHeaderValue, true, nil
 		}
-		// Do not interpolate {api_key} inside client-supplied content.
-		return clientHeaderValue, true, nil
 	}
 
-	if strings.Contains(template, "{api_key}") {
-		template = strings.ReplaceAll(template, "{api_key}", apiKey)
-	}
-	if strings.TrimSpace(template) == "" {
+	if placeholder.fallback == "" {
 		return "", false, nil
 	}
-	return template, true, nil
+	// Only {api_key} is expanded inside the fallback; parse rejects other braces.
+	return strings.ReplaceAll(placeholder.fallback, "{api_key}", apiKey), true, nil
 }
 
 // processHeaderOverride applies channel header overrides, with placeholder substitution.
 // Supported placeholders:
 //   - {api_key}: resolved to the channel API key
-//   - {client_header:<name>}: resolved to the incoming request header value
+//   - {client_header:<name>}: resolved to the incoming request header value;
+//     a "|<fallback>" suffix supplies the value when that header is absent, blank,
+//     or during channel tests, where the client request is not available
 //
 // Header passthrough rules (keys only; values are ignored):
 //   - "*": passthrough all incoming headers by name (excluding unsafe headers)
@@ -276,11 +326,8 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 		if !ok {
 			return nil, types.NewError(nil, types.ErrorCodeChannelHeaderOverrideInvalid)
 		}
-		if info.IsChannelTest && strings.HasPrefix(strings.TrimSpace(str), clientHeaderPlaceholderPrefix) {
-			continue
-		}
 
-		value, include, err := applyHeaderOverridePlaceholders(str, c, info.ApiKey)
+		value, include, err := applyHeaderOverridePlaceholders(str, c, info.ApiKey, !info.IsChannelTest)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeChannelHeaderOverrideInvalid)
 		}
